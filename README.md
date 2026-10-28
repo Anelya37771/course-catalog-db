@@ -156,3 +156,53 @@ Answers to the questions:
 3. **Two operations the index on `student_id` speeds up.** (a) Reading one student's enrollments (`WHERE student_id = ?`, a "my courses" page) and joins from a student to their enrollments. (b) Deleting a student: `ON DELETE CASCADE` has to find all of that student's enrollments, and without the index every `DELETE FROM students` would scan the whole `enrollments` table.
 
 The cost of the index: 896 kB of extra space, and every `INSERT`/`UPDATE`/`DELETE` on `enrollments` has to update it too. In the main database the same query on `courses` (`WHERE id = 'api-design'`) stays `Seq Scan on courses (cost=0.00..1.07)` even though `courses_pkey` exists.
+
+## Transaction
+
+Scenario: enroll a new student in a course — two inserts in one transaction.
+
+- **The second insert failed.** Inside `BEGIN`, the student `Madina Ospanova` was inserted (`INSERT 0 1`), then the enrollment into `no-such-course` failed with `violates foreign key constraint "enrollments_course_id_fkey"`. The prompt changed to `course_catalog=!>`: the transaction was aborted, and even a harmless `SELECT count(*) FROM students` was rejected with `current transaction is aborted, commands ignored until end of transaction block`. After `ROLLBACK`, `SELECT count(*) FROM students WHERE email = 'madina@example.com'` returned **0**: the first insert was rolled back too, although it was correct on its own.
+- **Window B saw 0 before COMMIT and 1 after COMMIT.** In window A both inserts (`web-security`) succeeded inside an open transaction (`=*>`). Window B, a separate connection, counted Madina: **0**. After `COMMIT` in window A, the same query in window B returned **1**, and both rows appeared at once. The tables then held 4 students and 7 enrollments. The isolation level is `read committed` (`SHOW default_transaction_isolation`): another client only ever sees committed data.
+- **Without a transaction**, every `INSERT` would commit on its own (autocommit). After the failed second insert the database would keep Madina **without an enrollment**, half an operation. Worse, if the client retried the request, the student insert would now fail with `23505 students_email_key` (409), so the user could never finish enrolling without manual cleanup.
+
+<details>
+<summary>psql output</summary>
+
+```
+course_catalog=> BEGIN;
+BEGIN
+course_catalog=*> INSERT INTO students (name, email) VALUES ('Madina Ospanova', 'madina@example.com');
+INSERT 0 1
+course_catalog=*> INSERT INTO enrollments (course_id, student_id)
+course_catalog-*> SELECT 'no-such-course', id FROM students WHERE email = 'madina@example.com';
+ERROR:  insert or update on table "enrollments" violates foreign key constraint "enrollments_course_id_fkey"
+DETAIL:  Key (course_id)=(no-such-course) is not present in table "courses".
+course_catalog=!> SELECT count(*) FROM students;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+course_catalog=!> ROLLBACK;
+ROLLBACK
+course_catalog=> SELECT count(*) FROM students WHERE email = 'madina@example.com';
+ count
+-------
+     0
+
+-- window A                                   -- window B
+BEGIN;
+INSERT INTO students ... 'Madina Ospanova' ;  
+INSERT 0 1
+INSERT INTO enrollments ... 'web-security' ;
+INSERT 0 1
+                                               SELECT count(*) FROM students WHERE email = 'madina@example.com';  -- 0
+COMMIT;
+                                               SELECT count(*) FROM students WHERE email = 'madina@example.com';  -- 1
+
+course_catalog=> SELECT s.name, c.title FROM enrollments e JOIN students s ON s.id = e.student_id
+                 JOIN courses c ON c.id = e.course_id WHERE s.email = 'madina@example.com';
+      name       |          title
+-----------------+-------------------------
+ Madina Ospanova | Web Security Essentials
+-- students 4, enrollments 7; default_transaction_isolation = read committed
+```
+</details>
+
+After the experiment the clean state was restored with `schema.sql` + `seed.sql` (6 / 3 / 6).
