@@ -319,3 +319,19 @@ The flat table [`experiments/norm_demo.sql`](experiments/norm_demo.sql) repeats 
 | **Insert** | added the course `web-security`, which nobody has taken | we had to insert a row with an **empty student**: there is nowhere to keep a course without a registration |
 
 How splitting into tables removes each one: the title is stored once, in `courses`, so renaming is a single `UPDATE` and there can't be two versions. Deleting an enrollment removes only the link row, and the course stays in `courses`. A new course is inserted into `courses` on its own, without a fake student. [`experiments/normalize.sql`](experiments/normalize.sql) moves the data with three `INSERT ... SELECT` (`GROUP BY` for students, `DISTINCT` for courses, `JOIN ... ON s.email = r.student_email` for enrollments). The result was 3 courses, 3 students, 6 enrollments, and the same six "name — title" pairs. Only three courses came across, because the three courses without registrations never existed in the flat table: that is the insert anomaly in action.
+
+### Task 2. A lost update and a row lock
+
+| Scheme | Window A | Window B | Result |
+|--------|----------|----------|--------|
+| read → compute in the program → write back | read 11, wrote `likes = 12` | read 11, wrote `likes = 12` | **12**: two likes, but one was lost |
+| `SET likes = likes + 1` | `RETURNING` 12 | `RETURNING` 13 | **13**: both likes counted |
+| `BEGIN; ... likes + 1` in A, not committed | returned 12, holds the row lock | the same `UPDATE` **waited** (still waiting after 3 s) | right after A's `COMMIT`, B answered **13** |
+
+When the program reads the number, adds one, and writes it back, two requests that read at the same time both write the same value: a **lost update**. `likes = likes + 1` is computed by the database at the moment of writing, under a row lock: the second `UPDATE` waits until the first transaction ends, then re-reads the latest committed value (12) and writes 13. That's why the like route uses a single `UPDATE ... RETURNING` (if the program really must read first, it should use `SELECT ... FOR UPDATE`). The likes were reset to 11 afterwards.
+
+### Task 3. Parameters instead of concatenation: SQL injection
+
+The input `x' OR '1'='1` glued into the query text turns `WHERE id = 'x' OR '1'='1'` into a condition that is true for every row: the query returned **all 6 courses**. With `PREPARE by_id (text) AS SELECT id, title FROM courses WHERE id = $1;` the same string returned **0 rows**, and `EXECUTE by_id('api-design')` returned one course.
+
+**Why the second variant is safe:** the query's structure is fixed when it is prepared, and the parameter is sent separately from the SQL text. The database always treats `$1` as one value of type `text`, never as SQL code, so quotes and `OR` inside it are just characters to compare with `id`. With concatenation, user input becomes part of the program. The drivers in week 7 (SQLAlchemy/psycopg) pass values the same way.
