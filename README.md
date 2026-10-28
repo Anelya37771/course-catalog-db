@@ -335,3 +335,19 @@ When the program reads the number, adds one, and writes it back, two requests th
 The input `x' OR '1'='1` glued into the query text turns `WHERE id = 'x' OR '1'='1'` into a condition that is true for every row: the query returned **all 6 courses**. With `PREPARE by_id (text) AS SELECT id, title FROM courses WHERE id = $1;` the same string returned **0 rows**, and `EXECUTE by_id('api-design')` returned one course.
 
 **Why the second variant is safe:** the query's structure is fixed when it is prepared, and the parameter is sent separately from the SQL text. The database always treats `$1` as one value of type `text`, never as SQL code, so quotes and `OR` inside it are just characters to compare with `id`. With concatenation, user input becomes part of the program. The drivers in week 7 (SQLAlchemy/psycopg) pass values the same way.
+
+### Task 4. Two more queries
+
+Added to `queries.sql` as queries 7 and 8:
+
+```
+-- 7. courses nobody is enrolled in        -- 8. students with more than one course
+          id                                      name       | courses
+----------------------                       ------------------+---------
+ api-design                                   Daniyar Bekov    |       3
+ databases-postgresql                         Aigerim Sadykova |       2
+ web-security                                (2 rows)
+(3 rows)
+```
+
+Query 7 uses `LEFT JOIN ... WHERE e.id IS NULL`, which keeps the courses with no matching enrollment (an anti-join). Query 8 uses `GROUP BY s.id ... HAVING count(*) > 1`: `WHERE` filters rows before grouping, `HAVING` filters the groups after.
