@@ -48,6 +48,8 @@ Experiments (optional):
 psql -h localhost -U catalog_app -d course_catalog -f experiments/violations.sql
 # step 6: the index experiment in the throwaway database
 psql -h localhost -U catalog_app -d idx_demo -f schema.sql -f experiments/idx_data.sql
+# schema.sql already contains the index; drop it to see the "before" plan again
+psql -h localhost -U catalog_app -d idx_demo -c "DROP INDEX enrollments_student_id_idx;"
 # bonus 1: the flat table, then the normalized schema
 psql -h localhost -U catalog_app -d norm_demo -f experiments/norm_demo.sql -f schema.sql -f experiments/normalize.sql
 ```
@@ -192,7 +194,7 @@ course_catalog=> SELECT count(*) AS enrollments FROM enrollments;    -- 6
 
 Query: `SELECT * FROM enrollments WHERE student_id = 777;`
 
-Database idx_demo: 500 courses, 20,000 students, 50,000 enrollments.
+Database idx_demo: 500 courses, 20,000 students, 50,000 enrollments. The "before" plan was taken while `schema.sql` had no `CREATE INDEX`; to repeat it with the final `schema.sql`, run `DROP INDEX enrollments_student_id_idx;` in idx_demo first.
 
 | | Before the index | After the index |
 |---|------------------|-----------------|
