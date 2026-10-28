@@ -2,6 +2,89 @@
 
 PostgreSQL schema for the course catalog (Lab 6, "Advanced Web Technologies").
 
+The catalog moves from Python lists in memory (`data.py`, `ENROLLMENTS` in Labs 4–5) into a database of three tables — `courses`, `students`, `enrollments` — with keys, constraints, a foreign-key index, and SQL for every API route.
+
+```
+course-catalog-db/
+├── schema.sql                # tables, keys, constraints, the index
+├── seed.sql                  # initial data: 6 courses, 3 students, 6 enrollments
+├── queries.sql               # queries for the API routes (+ bonus queries 7–8)
+├── experiments/
+│   ├── violations.sql        # step 5: the ten constraint violations in one file
+│   └── idx_data.sql          # step 6: 500 courses, 20,000 students, 50,000 enrollments
+└── README.md
+```
+
+All outputs below were captured on **PostgreSQL 16.15** with `psql` 16.15.
+
+## How to run
+
+PostgreSQL 16 or newer is required. Once, as the `postgres` superuser:
+
+```sql
+CREATE ROLE catalog_app LOGIN PASSWORD 'change-me';
+CREATE DATABASE course_catalog OWNER catalog_app;
+-- throwaway databases for the experiments (step 6 and bonus task 1)
+CREATE DATABASE idx_demo  OWNER catalog_app;
+CREATE DATABASE norm_demo OWNER catalog_app;
+```
+
+Then, from the project folder (it stops at the first error):
+
+```bash
+psql -h localhost -U catalog_app -d course_catalog -v ON_ERROR_STOP=1 -f schema.sql
+psql -h localhost -U catalog_app -d course_catalog -v ON_ERROR_STOP=1 -f seed.sql
+psql -h localhost -U catalog_app -d course_catalog -v ON_ERROR_STOP=1 -f queries.sql
+```
+
+Expected: `schema.sql` prints `DROP TABLE`, three `CREATE TABLE`, `CREATE INDEX`; `seed.sql` prints `INSERT 0 6`, `INSERT 0 3`, `INSERT 0 6`; `queries.sql` prints only results, no `ERROR`.
+
+Experiments (optional):
+
+```bash
+# step 5: every command must fail; the data stays 6 / 3 / 6
+psql -h localhost -U catalog_app -d course_catalog -f experiments/violations.sql
+# step 6: the index experiment in the throwaway database
+psql -h localhost -U catalog_app -d idx_demo -f schema.sql -f experiments/idx_data.sql
+```
+
+The password `change-me` is for teaching; real projects keep passwords out of git.
+
+## Schema
+
+```mermaid
+erDiagram
+    COURSES ||--o{ ENROLLMENTS : "course enrollments"
+    STUDENTS ||--o{ ENROLLMENTS : "student enrollments"
+    COURSES {
+        text id PK "course slug"
+        text title
+        text description
+        integer credits "CHECK credits > 0"
+        boolean is_elective "DEFAULT false"
+        integer likes "DEFAULT 0, CHECK likes >= 0"
+    }
+    STUDENTS {
+        bigint id PK "GENERATED ALWAYS AS IDENTITY"
+        text name "CHECK length >= 2"
+        text email UK
+    }
+    ENROLLMENTS {
+        bigint id PK "GENERATED ALWAYS AS IDENTITY"
+        text course_id FK "ON DELETE RESTRICT"
+        bigint student_id FK "ON DELETE CASCADE, indexed"
+        timestamptz enrolled_at "DEFAULT now()"
+    }
+```
+
+`courses` and `students` are independent entities; `enrollments` links them, and each of its rows says "this student is enrolled in this course". Both relationships are one-to-many: a course has many enrollments and a student has many enrollments, while every enrollment has exactly one course and one student. Together they form the **many-to-many** relationship between students and courses, and `UNIQUE (course_id, student_id)` guarantees that a pair appears only once.
+
+## Design decisions
+
+- **`courses.id` is a text slug, `students.id` is an automatic number.** The slug already exists in the domain: it is the course's address in the API and the frontend (`/courses/modern-frontend`), it is readable in logs and in `enrollments`, and it needs no extra lookup. The cons: the key is longer (more bytes in every foreign key and index), people have to invent it and keep it unique, and changing a slug later means updating every enrollment. Students have no natural, stable identifier (names repeat, an email can change), so the database issues a `bigint` identity: it is compact, guaranteed unique, and never needs to change. The cons: the number means nothing, has gaps after errors and rollbacks, and is only known after the insert (`RETURNING` or a lookup by email).
+- **`RESTRICT` on `enrollments.course_id`, `CASCADE` on `enrollments.student_id`.** An enrollment is part of a student's data: when a student is removed (for example, they ask for their account to be deleted), their enrollments have no meaning left, so they go with the student. A course is catalog content shared by many students: deleting it by mistake would silently wipe out other people's enrollment history. `RESTRICT` forces an explicit decision first (archive the course, or move or delete its enrollments), and the API answers 409.
+- **`timestamptz`, not `timestamp`; `text`, not `varchar(n)`.** `timestamptz` stores an absolute moment (internally in UTC) and shows it in the session's time zone, so enrollments made from different time zones, or before and after a time-zone change (Kazakhstan moved to a single UTC+5 zone in March 2024), compare correctly. `timestamp` is only a "wall clock" reading with no zone, and it becomes ambiguous. In PostgreSQL, `text` and `varchar(n)` are stored the same way and are equally fast; `n` would only add an arbitrary length limit that needs an `ALTER TABLE` to change. A real rule is expressed as a named `CHECK` instead (like `length(name) >= 2`).
+
 ## Constraint violation log
 
 Commands were run with `\set VERBOSITY verbose` (all of them are in [`experiments/violations.sql`](experiments/violations.sql)).
@@ -206,3 +289,15 @@ course_catalog=> SELECT s.name, c.title FROM enrollments e JOIN students s ON s.
 </details>
 
 After the experiment the clean state was restored with `schema.sql` + `seed.sql` (6 / 3 / 6).
+
+## Self-review against the checklist
+
+| What to check | Result |
+|---------------|--------|
+| Keys | **Yes.** Every table has a primary key (`courses.id` slug, `students.id` and `enrollments.id` identity). Both relationships have a foreign key: `enrollments.course_id → courses.id`, `enrollments.student_id → students.id`. |
+| Types | **Yes.** Identifiers are `bigint` identity (the slug is `text`), the moment of enrollment is `timestamptz`, counters are `integer`, the flag is `boolean`. There is no money column; a price would be `numeric(10,2)`, never `float`. |
+| Required values | **Yes.** All columns are `NOT NULL`: every field is required by the domain, and `description` is shown by the API. Optional values would need a reason; there are none, so NULL is allowed nowhere. |
+| Constraints | **Yes.** `CHECK (credits > 0)`, `CHECK (likes >= 0)`, `CHECK (length(name) >= 2)`, `UNIQUE (email)`, `UNIQUE (course_id, student_id)`. They match the API: `students_name_check` mirrors Pydantic's `Field(min_length=2)`. |
+| Deletion | **Yes, deliberate.** `ON DELETE RESTRICT` for courses (409 if enrollments exist), `ON DELETE CASCADE` for students (their enrollments go with them); both verified in the violation log, rows 10 and 11. |
+| Normalization | **Yes.** Each fact is stored once: a title only in `courses`, a name and email only in `students`; `enrollments` holds only keys and the date. There are no lists in a cell: a student's courses are rows in `enrollments`, not an array. Bonus 1 shows the anomalies of the flat alternative. |
+| Indexes and names | **Yes.** Indexes come automatically from the PKs and UNIQUEs; `enrollments_student_id_idx` was added for the foreign key. `course_id` is already covered by the unique pair's index (first column), so a separate index would be unneeded. Names are snake_case, tables plural (`courses`), foreign keys `<entity>_id`, constraints use PostgreSQL's default `<table>_<column>_<type>` scheme. |
