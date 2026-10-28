@@ -11,7 +11,9 @@ course-catalog-db/
 ├── queries.sql               # queries for the API routes (+ bonus queries 7–8)
 ├── experiments/
 │   ├── violations.sql        # step 5: the ten constraint violations in one file
-│   └── idx_data.sql          # step 6: 500 courses, 20,000 students, 50,000 enrollments
+│   ├── idx_data.sql          # step 6: 500 courses, 20,000 students, 50,000 enrollments
+│   ├── norm_demo.sql         # bonus 1: the flat registrations table
+│   └── normalize.sql         # bonus 1: moving the flat table into the normalized schema
 └── README.md
 ```
 
@@ -46,6 +48,8 @@ Experiments (optional):
 psql -h localhost -U catalog_app -d course_catalog -f experiments/violations.sql
 # step 6: the index experiment in the throwaway database
 psql -h localhost -U catalog_app -d idx_demo -f schema.sql -f experiments/idx_data.sql
+# bonus 1: the flat table, then the normalized schema
+psql -h localhost -U catalog_app -d norm_demo -f experiments/norm_demo.sql -f schema.sql -f experiments/normalize.sql
 ```
 
 The password `change-me` is for teaching; real projects keep passwords out of git.
@@ -301,3 +305,17 @@ After the experiment the clean state was restored with `schema.sql` + `seed.sql`
 | Deletion | **Yes, deliberate.** `ON DELETE RESTRICT` for courses (409 if enrollments exist), `ON DELETE CASCADE` for students (their enrollments go with them); both verified in the violation log, rows 10 and 11. |
 | Normalization | **Yes.** Each fact is stored once: a title only in `courses`, a name and email only in `students`; `enrollments` holds only keys and the date. There are no lists in a cell: a student's courses are rows in `enrollments`, not an array. Bonus 1 shows the anomalies of the flat alternative. |
 | Indexes and names | **Yes.** Indexes come automatically from the PKs and UNIQUEs; `enrollments_student_id_idx` was added for the foreign key. `course_id` is already covered by the unique pair's index (first column), so a separate index would be unneeded. Names are snake_case, tables plural (`courses`), foreign keys `<entity>_id`, constraints use PostgreSQL's default `<table>_<column>_<type>` scheme. |
+
+## Bonus
+
+### Task 1. Normalization: three anomalies of a flat table
+
+The flat table [`experiments/norm_demo.sql`](experiments/norm_demo.sql) repeats the student's name and email and the course's title and credits in every registration. Each experiment ran inside `BEGIN ... ROLLBACK` in the `norm_demo` database:
+
+| Anomaly | What we did | What happened |
+|---------|-------------|---------------|
+| **Update** | renamed `modern-frontend` in Daniyar's row only | `SELECT DISTINCT` showed **two titles** for one course: "Modern Frontend: React & Next.js" and "Modern Frontend: React 19 & Next.js 16" |
+| **Delete** | deleted the only registration in `backend-fastapi` | the **course itself disappeared** (0 rows): its title and credits lived only inside that registration |
+| **Insert** | added the course `web-security`, which nobody has taken | we had to insert a row with an **empty student**: there is nowhere to keep a course without a registration |
+
+How splitting into tables removes each one: the title is stored once, in `courses`, so renaming is a single `UPDATE` and there can't be two versions. Deleting an enrollment removes only the link row, and the course stays in `courses`. A new course is inserted into `courses` on its own, without a fake student. [`experiments/normalize.sql`](experiments/normalize.sql) moves the data with three `INSERT ... SELECT` (`GROUP BY` for students, `DISTINCT` for courses, `JOIN ... ON s.email = r.student_email` for enrollments). The result was 3 courses, 3 students, 6 enrollments, and the same six "name — title" pairs. Only three courses came across, because the three courses without registrations never existed in the flat table: that is the insert anomaly in action.
