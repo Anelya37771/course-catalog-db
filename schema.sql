@@ -28,3 +28,7 @@ CREATE TABLE enrollments (
     -- a student enrolls in a course only once
     UNIQUE (course_id, student_id)
 );
+
+-- Index on the foreign key student_id (step 6): PostgreSQL doesn't create one.
+-- It speeds up "one student's enrollments" and the ON DELETE CASCADE lookup.
+CREATE INDEX enrollments_student_id_idx ON enrollments (student_id);

@@ -100,3 +100,59 @@ course_catalog=> SELECT count(*) AS enrollments FROM enrollments;    -- 6
 </details>
 
 **Why check in the database if Pydantic already checks `min_length=2`?** Our API is not the only thing that writes to the database: an admin in psql, seed and migration scripts, a future version of the API, or another service can all insert rows without passing through Pydantic. The database is the single source of truth, so its rules protect the data itself, while Pydantic protects only one entry point (and gives the user a friendly 422 early). Some rules can only be guaranteed by the database: two parallel requests can both pass a "check, then insert" test in code, but `UNIQUE` and foreign keys stay correct under concurrency.
+
+## Index: EXPLAIN before and after
+
+Query: `SELECT * FROM enrollments WHERE student_id = 777;`
+
+Database idx_demo: 500 courses, 20,000 students, 50,000 enrollments.
+
+| | Before the index | After the index |
+|---|------------------|-----------------|
+| Access method | `Seq Scan on enrollments` | `Bitmap Index Scan on enrollments_student_id_idx` → `Bitmap Heap Scan` |
+| cost | 0.00..1042.00 | 4.31..15.59 |
+| Rows Removed by Filter | 49,997 (of 50,000) | — (no filter: only the 3 needed rows are read, `Heap Blocks: exact=3`) |
+| Execution Time (best of 3) | 2.328 ms | 0.099 ms (≈ 23× faster) |
+| Size | table 3336 kB | + index 896 kB (≈ ¼ of the table) |
+
+Before:
+
+```
+                          QUERY PLAN
+---------------------------------------------------------------
+ Seq Scan on enrollments  (cost=0.00..1042.00 rows=3 width=34) (actual time=0.049..2.298 rows=3 loops=1)
+   Filter: (student_id = 777)
+   Rows Removed by Filter: 49997
+ Planning Time: 0.220 ms
+ Execution Time: 2.328 ms
+```
+
+After `CREATE INDEX enrollments_student_id_idx ON enrollments (student_id);`:
+
+```
+                          QUERY PLAN
+-----------------------------------------------------------------------------------------
+ Bitmap Heap Scan on enrollments  (cost=4.31..15.59 rows=3 width=34) (actual time=0.035..0.045 rows=3 loops=1)
+   Recheck Cond: (student_id = 777)
+   Heap Blocks: exact=3
+   ->  Bitmap Index Scan on enrollments_student_id_idx  (cost=0.00..4.31 rows=3 width=0) (actual time=0.026..0.027 rows=3 loops=1)
+         Index Cond: (student_id = 777)
+ Planning Time: 0.372 ms
+ Execution Time: 0.099 ms
+```
+
+The other two queries already had indexes before the experiment:
+
+| Query | Plan | Where the index comes from |
+|-------|------|----------------------------|
+| `students WHERE email = 'student777@example.com'` | `Index Scan using students_email_key` (cost 0.29..8.30) | `UNIQUE (email)` creates an index by itself |
+| `enrollments WHERE course_id = 'course-7'` | `Bitmap Index Scan on enrollments_course_id_student_id_key` (cost 5.19..241.01) | `course_id` is the first column of the unique pair's index |
+| `enrollments WHERE student_id = 777` | `Seq Scan on enrollments` (cost 0.00..1042.00) | no index: `student_id` is a foreign key and the second column of the pair |
+
+Answers to the questions:
+
+1. **Why didn't PostgreSQL create an index on `enrollments.student_id`, although there are indexes on `email` and `course_id`?** PostgreSQL creates an index automatically only for `PRIMARY KEY` and `UNIQUE`, because it needs one to check uniqueness on every insert. `email` is `UNIQUE`, and `course_id` is the first column of the `UNIQUE (course_id, student_id)` index. A `FOREIGN KEY` doesn't need an index on the referencing column to be enforced (the check looks up the parent's primary key), so the index is left to the designer. `student_id` is the second column of the composite index: the B-tree is sorted by `course_id` first, so it can't jump to one `student_id`.
+2. **Why does a primary-key lookup on `courses` (six rows) use `Seq Scan`, while on `enrollments` (50 thousand rows) it goes through an index?** The planner compares costs, not "is there an index". Six courses fit on one 8 kB page: reading it costs 1.07, cheaper than reading an index page plus the table page. `enrollments` is 3336 kB (about 417 pages): a sequential scan costs 1042, while the primary-key index finds the row for about 8.3 (`Index Scan using enrollments_pkey`, cost 0.29..8.31 for `id = 777`).
+3. **Two operations the index on `student_id` speeds up.** (a) Reading one student's enrollments (`WHERE student_id = ?`, a "my courses" page) and joins from a student to their enrollments. (b) Deleting a student: `ON DELETE CASCADE` has to find all of that student's enrollments, and without the index every `DELETE FROM students` would scan the whole `enrollments` table.
+
+The cost of the index: 896 kB of extra space, and every `INSERT`/`UPDATE`/`DELETE` on `enrollments` has to update it too. In the main database the same query on `courses` (`WHERE id = 'api-design'`) stays `Seq Scan on courses (cost=0.00..1.07)` even though `courses_pkey` exists.
