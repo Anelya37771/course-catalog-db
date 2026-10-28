@@ -15,7 +15,9 @@ CREATE TABLE courses (
 CREATE TABLE students (
     id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,  -- the database issues the number
     name  text NOT NULL CHECK (length(name) >= 2),          -- at least two characters
-    email text NOT NULL UNIQUE                              -- no two students share one
+    email text NOT NULL UNIQUE,                             -- no two students share one
+    -- bonus 5: an email must contain @, and not as the first character
+    CONSTRAINT students_email_format CHECK (position('@' IN email) > 1)
 );
 
 CREATE TABLE enrollments (

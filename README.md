@@ -71,7 +71,7 @@ erDiagram
     STUDENTS {
         bigint id PK "GENERATED ALWAYS AS IDENTITY"
         text name "CHECK length >= 2"
-        text email UK
+        text email UK "must contain @"
     }
     ENROLLMENTS {
         bigint id PK "GENERATED ALWAYS AS IDENTITY"
@@ -301,10 +301,10 @@ After the experiment the clean state was restored with `schema.sql` + `seed.sql`
 | Keys | **Yes.** Every table has a primary key (`courses.id` slug, `students.id` and `enrollments.id` identity). Both relationships have a foreign key: `enrollments.course_id → courses.id`, `enrollments.student_id → students.id`. |
 | Types | **Yes.** Identifiers are `bigint` identity (the slug is `text`), the moment of enrollment is `timestamptz`, counters are `integer`, the flag is `boolean`. There is no money column; a price would be `numeric(10,2)`, never `float`. |
 | Required values | **Yes.** All columns are `NOT NULL`: every field is required by the domain, and `description` is shown by the API. Optional values would need a reason; there are none, so NULL is allowed nowhere. |
-| Constraints | **Yes.** `CHECK (credits > 0)`, `CHECK (likes >= 0)`, `CHECK (length(name) >= 2)`, `UNIQUE (email)`, `UNIQUE (course_id, student_id)`. They match the API: `students_name_check` mirrors Pydantic's `Field(min_length=2)`. |
+| Constraints | **Yes.** `CHECK (credits > 0)`, `CHECK (likes >= 0)`, `CHECK (length(name) >= 2)`, `students_email_format` (bonus 5), `UNIQUE (email)`, `UNIQUE (course_id, student_id)`. They match the API: `students_name_check` mirrors Pydantic's `Field(min_length=2)`. |
 | Deletion | **Yes, deliberate.** `ON DELETE RESTRICT` for courses (409 if enrollments exist), `ON DELETE CASCADE` for students (their enrollments go with them); both verified in the violation log, rows 10 and 11. |
 | Normalization | **Yes.** Each fact is stored once: a title only in `courses`, a name and email only in `students`; `enrollments` holds only keys and the date. There are no lists in a cell: a student's courses are rows in `enrollments`, not an array. Bonus 1 shows the anomalies of the flat alternative. |
-| Indexes and names | **Yes.** Indexes come automatically from the PKs and UNIQUEs; `enrollments_student_id_idx` was added for the foreign key. `course_id` is already covered by the unique pair's index (first column), so a separate index would be unneeded. Names are snake_case, tables plural (`courses`), foreign keys `<entity>_id`, constraints use PostgreSQL's default `<table>_<column>_<type>` scheme. |
+| Indexes and names | **Yes.** Indexes come automatically from the PKs and UNIQUEs; `enrollments_student_id_idx` was added for the foreign key. `course_id` is already covered by the unique pair's index (first column), so a separate index would be unneeded. Names are snake_case, tables plural (`courses`), foreign keys `<entity>_id`, constraints use PostgreSQL's default `<table>_<column>_<type>` scheme plus one explicit name, `students_email_format`. |
 
 ## Bonus
 
@@ -351,3 +351,19 @@ Added to `queries.sql` as queries 7 and 8:
 ```
 
 Query 7 uses `LEFT JOIN ... WHERE e.id IS NULL`, which keeps the courses with no matching enrollment (an anti-join). Query 8 uses `GROUP BY s.id ... HAVING count(*) > 1`: `WHERE` filters rows before grouping, `HAVING` filters the groups after.
+
+### Task 5. A new rule for a live table: ALTER TABLE
+
+```
+course_catalog=> ALTER TABLE students
+course_catalog->     ADD CONSTRAINT students_email_format CHECK (position('@' IN email) > 1);
+ALTER TABLE
+course_catalog=> INSERT INTO students (name, email) VALUES ('Test User', 'no-at-sign');
+ERROR:  new row for relation "students" violates check constraint "students_email_format"
+DETAIL:  Failing row contains (4, Test User, no-at-sign).
+course_catalog=> INSERT INTO students (name, email) VALUES ('Test User', '@example.com');
+ERROR:  new row for relation "students" violates check constraint "students_email_format"
+DETAIL:  Failing row contains (5, Test User, @example.com).
+```
+
+`ALTER TABLE` first checked the three existing emails (all valid) and then applied the rule without recreating the table. `position('@' IN email) > 1` requires an `@` that is not the first character, so `@example.com` is rejected too. The same named constraint was added to `CREATE TABLE students` in `schema.sql`, so the repository matches the database. In a real project this would be an Alembic migration (week 7).
